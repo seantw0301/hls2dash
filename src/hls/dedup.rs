@@ -53,6 +53,12 @@ impl SegmentDedup {
         self.recent.clear();
     }
 
+    /// Whole playlist ends far behind the last ingested seq: upstream restarted numbering.
+    /// A stale replica lags by a segment or two; a real reset drops past the whole window.
+    pub fn playlist_regressed(last_seq: Option<u64>, tail_seq: u64, len: usize) -> bool {
+        last_seq.is_some_and(|last| last > tail_seq.saturating_add(len as u64 + 2))
+    }
+
     /// Check monotonicity before fetching segment bytes.
     pub fn check_seq_order(last_seq: Option<u64>, seq: u64) -> SeqOrderAction {
         let Some(last) = last_seq else {
@@ -137,6 +143,16 @@ fn segment_fingerprint(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_regressed_small_reset_and_stale_replica() {
+        // reset from 52 to a fresh window 0..=1
+        assert!(SegmentDedup::playlist_regressed(Some(52), 1, 2));
+        // stale replica one or two segments behind
+        assert!(!SegmentDedup::playlist_regressed(Some(52), 50, 6));
+        assert!(!SegmentDedup::playlist_regressed(Some(52), 52, 6));
+        assert!(!SegmentDedup::playlist_regressed(None, 0, 1));
+    }
 
     #[test]
     fn seq_order_detects_rewind_and_reset() {

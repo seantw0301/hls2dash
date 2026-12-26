@@ -186,7 +186,12 @@ async fn prepare_segment_seq_dash(
     packager: &mut DashPackager,
     demux: &mut TsDemuxBridge,
 ) -> bool {
-    if seen.contains(&seg.seq) {
+    if seen.contains(&seg.seq)
+        && !matches!(
+            SegmentDedup::check_seq_order(*last_seq, seg.seq),
+            SeqOrderAction::SequenceReset
+        )
+    {
         return false;
     }
 
@@ -217,7 +222,12 @@ fn prepare_segment_seq_mpegts(
     last_seq: &mut Option<u64>,
     stitcher: &mut TsStitcher,
 ) -> Result<bool> {
-    if seen.contains(&seg.seq) {
+    if seen.contains(&seg.seq)
+        && !matches!(
+            SegmentDedup::check_seq_order(*last_seq, seg.seq),
+            SeqOrderAction::SequenceReset
+        )
+    {
         return Ok(false);
     }
 
@@ -295,6 +305,17 @@ async fn pull_session_dash(
 
         let pl: MediaPlaylist = parse_media_playlist(&body)?;
         let poll = Duration::from_secs_f64((pl.target_duration * 0.5).clamp(1.0, 6.0));
+
+        if let Some(tail) = pl.segments.last() {
+            if SegmentDedup::playlist_regressed(last_seq, tail.seq, pl.segments.len()) {
+                warn!(channel, tail = tail.seq, ?last_seq, "HLS playlist numbering restarted");
+                seen.clear();
+                dedup.clear();
+                packager.prepare_for_reconnect().await;
+                demux = TsDemuxBridge::new();
+                last_seq = None;
+            }
+        }
 
         if seen.is_empty() && !pl.segments.is_empty() {
             let skip = pl.segments.len().saturating_sub(3);
@@ -492,6 +513,16 @@ async fn pull_session_mpegts(
 
         let pl: MediaPlaylist = parse_media_playlist(&body)?;
         let poll = Duration::from_secs_f64((pl.target_duration * poll_factor).clamp(0.5, 6.0));
+
+        if let Some(tail) = pl.segments.last() {
+            if SegmentDedup::playlist_regressed(last_seq, tail.seq, pl.segments.len()) {
+                warn!(channel, tail = tail.seq, ?last_seq, "HLS playlist numbering restarted");
+                seen.clear();
+                dedup.clear();
+                stitcher.prepare_for_reconnect()?;
+                last_seq = None;
+            }
+        }
 
         if seen.is_empty() && !pl.segments.is_empty() {
             let skip = pl.segments.len().saturating_sub(keep_on_start);
