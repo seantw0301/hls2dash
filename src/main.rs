@@ -17,6 +17,11 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// The malloc zig links for musl never returns freed blocks under 32 KB to the OS; demo1 sat at
+/// 2.1 GB with 30 channels while about 10 MB per channel was in use. mimalloc v2 gives it back.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "hls2dash",
