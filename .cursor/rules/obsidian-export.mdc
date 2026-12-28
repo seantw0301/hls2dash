@@ -1,0 +1,42 @@
+---
+description: Obsidian 產出路徑硬規定 — 所有匯出給 Obsidian 的文件必須放入指定 Vault 目錄
+alwaysApply: true
+---
+
+# Obsidian 產出路徑（硬）
+
+## 唯一目標目錄
+
+產出給 Obsidian 的文件（知識庫匯出、筆記、MOC、整理後的 `.md`）**必須**放入：
+
+```text
+/Users/seantw/Documents/Obsidian Vault/inbox/cursor/hls2dash
+```
+
+## 強制
+
+- 預設／後續產出：**一律**寫入上述 `inbox/cursor/hls2dash`（可依主題分子資料夾）
+- **禁止**只留在 repo `doc/` 就當作已匯出；`doc/` 仍為專案原始說明，Obsidian 為**另外一份**產出
+- 入口建議：`00 Home.md`（MOC）
+- 檔案需含 YAML frontmatter：`project: hls2dash`、適當 `tags`；連結用 `[[wikilink]]`
+- 仍遵守「禁止真實串流位置」規則（見 `no-real-stream-urls.mdc`）
+
+## 與 repo `doc/` 的關係
+
+| 位置 | 角色 |
+|------|------|
+| `doc/`（本 repo） | 專案原始說明文件 |
+| `.../inbox/cursor/hls2dash` | Obsidian 知識庫產出 |
+
+## 檢查
+
+```
+[ ] Obsidian 產出路徑 = /Users/seantw/Documents/Obsidian Vault/inbox/cursor/hls2dash
+[ ] 未寫到其他 vault 子目錄作為最終產出
+```
+
+```text
+❌ /Users/seantw/case2026/rust/hls2dash/doc/obsidian/...
+❌ /Users/seantw/Documents/Obsidian Vault/inbox/cursor/<其他專案>/
+✅ /Users/seantw/Documents/Obsidian Vault/inbox/cursor/hls2dash/...
+```
