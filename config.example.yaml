@@ -1,7 +1,8 @@
-# Egress mode: dash | mpegts (exactly one).
+# Egress mode: dash | mpegts | both.
 # dash   → http://host:port/live/<channel>/index.mpd
 # mpegts → http://host:port/live/<channel>/mpegts
 #   (direct HLS .ts stitch → continuous TS; no CMAF)
+# both   → both URLs from one HLS pull; DASH files live under <cache.dir>/dash
 output_mode: dash
 
 dash:
@@ -11,13 +12,19 @@ dash:
 cache:
   dir: "./cache"
   segment_duration_secs: 2
-  window_segments: 90
-  cleanup_interval_secs: 180
+  # Live MPD window (150 × 2s = 5 min). Hard delete age: max_retain_secs / ttl_secs.
+  window_segments: 150
+  # MPD window for output_mode: both (keyframe-cut segments, usually 2-5 s each).
+  dash_window_segments: 60
+  max_retain_secs: 900
+  ttl_secs: 900
+  cleanup_interval_secs: 30
 
 # Used when output_mode: mpegts (trans_server-aligned knobs).
 mpegts:
   live_holdback_segments: 6
   min_buffer_segments: 3
+  proto_min_buffer_segments: 2  # X-AvRelay-Proto: 1 clients
   max_segment_lag: 10
   send_queue: 32
   poll_interval_secs: 2
@@ -25,8 +32,19 @@ mpegts:
   egress_chunk_ms: 250
   ingest_poll_factor: 0.25
 
+# Embedded source_server (needs dash or both). Channels follow `pull`; ports, push
+# token etc. come from this source_server YAML, whose `channels:` may be [].
+source:
+  enable: false
+  config: "./source.yaml"
+
 # Global: fail → wait N seconds → retry (all channels).
 reconnect_secs: 3
+
+# 日誌：stdout + 每日輪替檔；超過 retain_days 自動刪除（預設 3 天）
+logging:
+  dir: "./logs"
+  retain_days: 3
 
 # Frame-loss recovery and safe cache retention.
 recovery:

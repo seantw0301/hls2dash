@@ -41,27 +41,36 @@ struct ChannelEntry {
 pub struct ChannelRegistry {
     inner: Arc<AsyncMutex<HashMap<String, ChannelEntry>>>,
     cache_dir: PathBuf,
+    /// Root of DASH media; differs from `cache_dir` only in `both`.
+    dash_dir: PathBuf,
     cache: CacheConfig,
     reconnect_secs: u64,
     output_mode: OutputMode,
     mpegts: MpegTsConfig,
     recovery: RecoveryConfig,
     retention: Arc<RetentionRegistry>,
+    dash_retention: Arc<RetentionRegistry>,
     http: Client,
 }
 
 impl ChannelRegistry {
     /// Create an empty registry bound to cache settings.
-    pub fn new(cfg: &Config, retention: Arc<RetentionRegistry>) -> Self {
+    pub fn new(
+        cfg: &Config,
+        retention: Arc<RetentionRegistry>,
+        dash_retention: Arc<RetentionRegistry>,
+    ) -> Self {
         Self {
             inner: Arc::new(AsyncMutex::new(HashMap::new())),
             cache_dir: cfg.cache.dir.clone(),
+            dash_dir: cfg.dash_cache_dir(),
             cache: cfg.cache.clone(),
             reconnect_secs: cfg.reconnect_secs.max(1),
             output_mode: cfg.output_mode,
             mpegts: cfg.mpegts.clone(),
             recovery: cfg.recovery.clone(),
             retention,
+            dash_retention,
             http: Client::builder()
                 .user_agent("hls2dash/0.1")
                 .build()
@@ -194,7 +203,11 @@ impl ChannelRegistry {
         self.stop_worker(&mut entry).await;
         drop(guard);
         self.retention.remove_channel(id);
+        self.dash_retention.remove_channel(id);
         crate::cache::remove_channel_dir(&self.cache_dir, id);
+        if self.dash_dir != self.cache_dir {
+            crate::cache::remove_channel_dir(&self.dash_dir, id);
+        }
         Ok(())
     }
 
@@ -238,12 +251,14 @@ impl ChannelRegistry {
         let hls_url = entry.hls_url.clone();
         let channel = id.to_string();
         let out_dir = self.cache_dir.join("live").join(id);
+        let dash_dir = self.dash_dir.join("live").join(id);
         let cache = self.cache.clone();
         let reconnect_secs = self.reconnect_secs;
         let output_mode = self.output_mode;
         let mpegts = self.mpegts.clone();
         let recovery = self.recovery.clone();
         let retention = Arc::clone(&self.retention);
+        let dash_retention = Arc::clone(&self.dash_retention);
         let last_error = Arc::clone(&entry.last_error);
         let token = cancel.clone();
 
@@ -257,12 +272,14 @@ impl ChannelRegistry {
                 hls_url,
                 channel,
                 out_dir,
+                dash_dir,
                 cache,
                 reconnect_secs,
                 output_mode,
                 mpegts,
                 recovery,
                 retention,
+                dash_retention,
                 token,
                 last_error,
             )

@@ -45,6 +45,31 @@
 
 僅 **H.264（AVC）+ AAC**（dash 模式 demux 時強制）。mpegts 模式原樣 stitch origin TS。
 
+## DASH 切片策略（Origin CMAF 契約）
+
+與 `rtmp2dash` 共用同一契約；進 **source_server／P2P** 的頻道必須 `output_mode: dash`。完整說明見 p2p repo [`doc/segment_chunk_p2p_design.md`](../../p2p/doc/segment_chunk_p2p_design.md)。
+
+- 目標切片：`cache.segment_duration_secs` 預設 **2 秒**；video keyframe 達標後切 `seg_N.m4s`。
+- 合格容差：**[1.5, 2.5]s**；超出記 metrics／可標 `degraded`。
+- MPD：`SegmentTimeline`，`S@d` 取自實際 traf；timescale **1000**；`window_segments` 預設 **150**（≤5 分鐘）；`max_retain_secs`／`ttl_secs` 預設 **900**（15 分鐘），逾齡切片硬刪。
+- **禁止 phantom gap**：不得把無對應 `.m4s` 的條目寫入 MPD（`inject_gap` 僅可記 metrics，不寫 `S`）。
+- 世代不變量與 rtmp2dash 相同：`index.mpd` 只列出與當前 `init.mp4` 同一世代、且 `tfdt` 單調的切片。
+- `GET /channels` 在 dash 模式：**`mpd` 必填**。
+- mpegts + `pace_egress`：**egress 節奏旁路**，不是 Origin CMAF／P2P L0 chunk。
+
 ## 重試
 
 任一拉流失敗 → 記錄錯誤 → sleep 全域 `reconnect_secs`（預設 3）→ 重試。僅 `enable=false` 結束 worker。
+
+## `both` 與內建 source_server
+
+- `both`：mpegts session 下載的每片同時交給 `hls::dash_tap`（獨立 task、有界佇列）封裝成 CMAF。佇列滿就丟片並記 gap，DASH 端任何錯誤都不影響 mpegts。
+- `source.enable`：同一行程啟動 `source_server` 函式庫，直接讀磁碟上的 DASH 片段，提供 HLS／edge 推送給 P2P 機隊；埠號與權杖同獨立版。
+- `hls::pacer`：DASH 端依播放速度逐 GOP 釋出，避免上游長片造成直播端跳動；積壓超過「一片上游＋4 秒」才提早送出。
+- `hls::line_guard`：mpegts 拉流只跟同一條上游線路，避免多台編碼器輪流回應造成反覆重置。
+
+## 記憶體配置器
+
+- 正式版用 `cargo zigbuild`（musl）編譯，zig 內附的 malloc 不會把釋放後的小於 32 KB 區塊還給系統；demo1（30 台）曾累積到 2.1 GB，實際使用約每台 10 MB。
+- 因此 `src/main.rs` 指定 mimalloc v2。不要拿掉 `v2`：v3 預設值在同樣測試中釋放後仍佔住大部分記憶體。
+- 主機的 `/sys/kernel/mm/transparent_hugepage/enabled` 為 `always` 時，服務要設 `MIMALLOC_ALLOW_THP=0`，避免大頁撐大用量。

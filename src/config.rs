@@ -4,13 +4,15 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// Egress mode: exactly one of DASH or continuous MPEG-TS.
+/// Egress mode: DASH, continuous MPEG-TS, or both from a single HLS pull.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputMode {
     #[default]
     Dash,
     Mpegts,
+    /// MPEG-TS on `/mpegts` plus DASH remuxed aside under `{cache.dir}/dash`.
+    Both,
 }
 
 impl OutputMode {
@@ -18,6 +20,7 @@ impl OutputMode {
         match self {
             OutputMode::Dash => "dash",
             OutputMode::Mpegts => "mpegts",
+            OutputMode::Both => "both",
         }
     }
 }
@@ -27,7 +30,7 @@ pub struct Config {
     /// Listen / bind for HTTP egress (DASH or MPEG-TS).
     pub dash: DashConfig,
     pub cache: CacheConfig,
-    /// `dash` or `mpegts` — mutually exclusive egress (2選1).
+    /// `dash`, `mpegts` or `both`.
     #[serde(default)]
     pub output_mode: OutputMode,
     /// MPEG-TS streamer knobs (used when `output_mode: mpegts`).
@@ -36,11 +39,41 @@ pub struct Config {
     /// Global pull reconnect delay (seconds) for every channel.
     #[serde(default = "default_reconnect_secs")]
     pub reconnect_secs: u64,
+    /// Rolling file logs: `dir` (default `./logs`) and `retain_days` (default 3).
+    #[serde(default)]
+    pub logging: fleet_logging::LoggingConfig,
     /// Frame-loss recovery and safe-cache retention knobs.
     #[serde(default)]
     pub recovery: RecoveryConfig,
+    /// Embedded source_server (HLS + edge push for the P2P fleet).
+    #[serde(default)]
+    pub source: SourceConfig,
     #[serde(default)]
     pub pull: Vec<PullSource>,
+}
+
+/// Embedded source_server: channels come from `pull`, everything else (ports,
+/// push token, permission) from a normal source_server YAML file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceConfig {
+    #[serde(default)]
+    pub enable: bool,
+    /// source_server config path; its `channels:` may be an empty list.
+    #[serde(default = "default_source_config")]
+    pub config: PathBuf,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            config: default_source_config(),
+        }
+    }
+}
+
+fn default_source_config() -> PathBuf {
+    PathBuf::from("source.yaml")
 }
 
 /// Frame-loss recovery and cache retention settings.
@@ -95,6 +128,9 @@ pub struct MpegTsConfig {
     /// Do not open `/mpegts` until at least this many stitched segments exist.
     #[serde(default = "default_min_buffer_segments")]
     pub min_buffer_segments: u64,
+    /// `min_buffer` for AvRelay proto clients (`X-AvRelay-Proto: 1`).
+    #[serde(default = "default_proto_min_buffer_segments")]
+    pub proto_min_buffer_segments: u64,
     /// If client falls more than this many segments behind safe edge, jump forward.
     #[serde(default = "default_max_segment_lag")]
     pub max_segment_lag: u64,
@@ -120,6 +156,7 @@ impl Default for MpegTsConfig {
         Self {
             live_holdback_segments: default_live_holdback_segments(),
             min_buffer_segments: default_min_buffer_segments(),
+            proto_min_buffer_segments: default_proto_min_buffer_segments(),
             max_segment_lag: default_max_segment_lag(),
             send_queue: default_mpegts_send_queue(),
             poll_interval_secs: default_mpegts_poll_interval_secs(),
@@ -137,21 +174,59 @@ pub struct CacheConfig {
     pub segment_duration_secs: f64,
     #[serde(default = "default_window_segments")]
     pub window_segments: usize,
-    #[serde(default)]
+    /// MPD window for `output_mode: both` (DASH segments are cut on keyframes,
+    /// so they run longer than `segment_duration_secs`).
+    #[serde(default = "default_dash_window_segments")]
+    pub dash_window_segments: usize,
+    /// Soft TTL hint for janitor; always clamped by [`Self::max_retain_secs`].
+    /// Default **900** when omitted (same as max_retain).
+    #[serde(default = "default_ttl_secs")]
     pub ttl_secs: Option<u64>,
+    /// Hard ceiling for on-disk segment age (seconds). Default **900** (15 minutes).
+    /// Janitor deletes any segment older than this even if retention watermarks
+    /// would otherwise protect it — prevents unbounded cache growth.
+    #[serde(default = "default_max_retain_secs")]
+    pub max_retain_secs: u64,
     #[serde(default = "default_cleanup_interval_secs")]
     pub cleanup_interval_secs: u64,
+    /// Opt-in re-encode for upstream GOP that cannot meet 2s keyframe cuts.
+    /// `off` (default) = passthrough; `force_2s_gop` = ffmpeg/libx264 keyint=fps×2.
+    #[serde(default = "default_reencode_profile")]
+    pub reencode_profile: ReencodeProfile,
+}
+
+/// Ingest re-encode profile (Phase 4). Default remains passthrough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReencodeProfile {
+    #[default]
+    Off,
+    Force2sGop,
+}
+
+fn default_reencode_profile() -> ReencodeProfile {
+    ReencodeProfile::Off
 }
 
 impl CacheConfig {
-    /// Effective TTL used by the janitor (never below the live window duration).
+    /// Live window duration in seconds (`window_segments × segment_duration`).
+    pub fn window_secs(&self) -> u64 {
+        (self.window_segments as f64 * self.segment_duration_secs)
+            .ceil()
+            .max(1.0) as u64
+    }
+
+    /// Effective TTL used by the janitor.
+    ///
+    /// Defaults to [`default_ttl_secs`] (900), optional `ttl_secs` may raise it,
+    /// but **never** exceeds [`Self::max_retain_secs`].
     pub fn effective_ttl_secs(&self) -> u64 {
-        let window_secs = (self.window_segments as f64 * self.segment_duration_secs).ceil() as u64;
-        let floor = window_secs.saturating_mul(2).max(30);
-        match self.ttl_secs {
-            Some(t) => t.max(floor),
-            None => floor,
-        }
+        let cap = self.max_retain_secs.max(1);
+        let desired = match self.ttl_secs {
+            Some(t) => t.max(1),
+            None => default_ttl_secs().unwrap_or(900),
+        };
+        desired.min(cap)
     }
 }
 
@@ -176,11 +251,24 @@ fn default_segment_duration() -> f64 {
 }
 
 fn default_window_segments() -> usize {
-    90
+    // 150 × 2s = 300s live MPD window (must stay ≤ max_retain_secs).
+    150
+}
+
+fn default_dash_window_segments() -> usize {
+    60
+}
+
+fn default_ttl_secs() -> Option<u64> {
+    Some(900)
+}
+
+fn default_max_retain_secs() -> u64 {
+    900
 }
 
 fn default_cleanup_interval_secs() -> u64 {
-    10
+    30
 }
 
 fn default_reconnect_secs() -> u64 {
@@ -193,6 +281,10 @@ fn default_live_holdback_segments() -> u64 {
 
 fn default_min_buffer_segments() -> u64 {
     3
+}
+
+fn default_proto_min_buffer_segments() -> u64 {
+    2
 }
 
 fn default_max_segment_lag() -> u64 {
@@ -251,22 +343,54 @@ impl Config {
         if self.cache.window_segments == 0 {
             bail!("cache.window_segments must be >= 1");
         }
+        if self.cache.dash_window_segments == 0 {
+            bail!("cache.dash_window_segments must be >= 1");
+        }
+        if self.source.enable && !self.is_dash() {
+            bail!("source.enable needs output_mode: dash or both");
+        }
+        if self.cache.max_retain_secs == 0 {
+            bail!("cache.max_retain_secs must be >= 1");
+        }
         if self.cache.cleanup_interval_secs == 0 {
             bail!("cache.cleanup_interval_secs must be >= 1");
         }
         if self.reconnect_secs == 0 {
             bail!("reconnect_secs must be >= 1");
         }
+        let window_secs = self.cache.window_secs();
+        if window_secs > self.cache.max_retain_secs {
+            bail!(
+                "cache window is {window_secs}s (window_segments×segment_duration) but \
+                 max_retain_secs is {}; reduce window or raise max_retain_secs",
+                self.cache.max_retain_secs
+            );
+        }
         if let Some(ttl) = self.ttl_secs_opt() {
             if ttl == 0 {
                 bail!("cache.ttl_secs must be >= 1 when set");
             }
+            if ttl > self.cache.max_retain_secs {
+                bail!(
+                    "cache.ttl_secs ({ttl}) exceeds max_retain_secs ({})",
+                    self.cache.max_retain_secs
+                );
+            }
+        }
+        if matches!(self.cache.reencode_profile, ReencodeProfile::Force2sGop) {
+            tracing::warn!(
+                "cache.reencode_profile=force_2s_gop is configured (opt-in Phase 4); \
+                 passthrough remains preferred when upstream GOP can be fixed — see doc/gop_origin_runbook.md"
+            );
         }
         if self.mpegts.live_holdback_segments == 0 {
             bail!("mpegts.live_holdback_segments must be >= 1");
         }
         if self.mpegts.min_buffer_segments == 0 {
             bail!("mpegts.min_buffer_segments must be >= 1");
+        }
+        if self.mpegts.proto_min_buffer_segments == 0 {
+            bail!("mpegts.proto_min_buffer_segments must be >= 1");
         }
         if self.mpegts.max_segment_lag == 0 {
             bail!("mpegts.max_segment_lag must be >= 1");
@@ -318,12 +442,23 @@ impl Config {
         self.cache.dir.join("live").join(channel_id)
     }
 
+    /// DASH egress is on (`dash` or `both`).
     pub fn is_dash(&self) -> bool {
-        self.output_mode == OutputMode::Dash
+        matches!(self.output_mode, OutputMode::Dash | OutputMode::Both)
     }
 
+    /// MPEG-TS egress is on (`mpegts` or `both`).
     pub fn is_mpegts(&self) -> bool {
-        self.output_mode == OutputMode::Mpegts
+        matches!(self.output_mode, OutputMode::Mpegts | OutputMode::Both)
+    }
+
+    /// Cache root holding DASH media as `live/<channel>/`. Kept apart from the
+    /// MPEG-TS files in `both`, because each side numbers and prunes `seg_*`.
+    pub fn dash_cache_dir(&self) -> PathBuf {
+        match self.output_mode {
+            OutputMode::Both => self.cache.dir.join("dash"),
+            _ => self.cache.dir.clone(),
+        }
     }
 }
 
@@ -339,4 +474,76 @@ pub fn is_safe_channel(channel: &str) -> bool {
 /// Default enable for API-created channels.
 pub fn default_enabled() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cache(window: usize, ttl: Option<u64>, max_retain: u64) -> CacheConfig {
+        CacheConfig {
+            dir: PathBuf::from("./cache"),
+            segment_duration_secs: 2.0,
+            window_segments: window,
+            dash_window_segments: 60,
+            ttl_secs: ttl,
+            max_retain_secs: max_retain,
+            cleanup_interval_secs: 30,
+            reencode_profile: ReencodeProfile::Off,
+        }
+    }
+
+    #[test]
+    fn effective_ttl_capped_at_max_retain() {
+        let c = sample_cache(150, Some(600), 300);
+        assert_eq!(c.effective_ttl_secs(), 300);
+    }
+
+    #[test]
+    fn effective_ttl_defaults_to_900_capped_by_max_retain() {
+        let c = sample_cache(90, None, 900);
+        assert_eq!(c.window_secs(), 180);
+        assert_eq!(c.effective_ttl_secs(), 900);
+        let capped = sample_cache(90, None, 300);
+        assert_eq!(capped.effective_ttl_secs(), 300);
+    }
+
+    #[test]
+    fn window_must_fit_max_retain() {
+        let cfg = Config {
+            dash: DashConfig {
+                listen: "0.0.0.0".into(),
+                port: 8080,
+            },
+            cache: sample_cache(200, None, 300), // 400s window > 300
+            output_mode: OutputMode::Dash,
+            mpegts: MpegTsConfig::default(),
+            reconnect_secs: 3,
+            recovery: RecoveryConfig::default(),
+            source: SourceConfig::default(),
+            pull: vec![],
+            logging: fleet_logging::LoggingConfig::default(),
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn both_mode_enables_each_egress_and_separates_dash_files() {
+        let cfg: Config = serde_yaml::from_str(
+            "output_mode: both\ndash: {listen: 0.0.0.0, port: 1}\ncache: {dir: /c}\nsource: {enable: true}\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.is_dash() && cfg.is_mpegts());
+        assert_eq!(cfg.dash_cache_dir(), PathBuf::from("/c/dash"));
+    }
+
+    #[test]
+    fn source_needs_dash_egress() {
+        let cfg: Config = serde_yaml::from_str(
+            "output_mode: mpegts\ndash: {listen: 0.0.0.0, port: 1}\ncache: {dir: /c}\nsource: {enable: true}\n",
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+    }
 }

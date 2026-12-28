@@ -2,6 +2,7 @@ use crate::cache::RetentionRegistry;
 use crate::config::CacheConfig;
 use crate::dash::fmp4_duration::{first_tfdt_base_time, first_traf_duration_ticks};
 use crate::dash::mpd::{self, MpdTrackInfo, TimelineEntry};
+use crate::dash::origin_metrics;
 use crate::dash::writer::{clear_channel_dir, PackagerWriter};
 use crate::demux::{AccessUnit, AUDIO_TRACK_ID, TIMESCALE, VIDEO_TRACK_ID};
 use anyhow::Result;
@@ -52,6 +53,10 @@ pub struct DashPackager {
     skip_to_keyframe: bool,
     /// Defer segment deletes until after MPD no longer references them.
     pending_deletes: Vec<u64>,
+    /// Consecutive segments outside [1.5, 2.5]s for degraded detection.
+    consecutive_out_of_tolerance: u32,
+    /// Latched once when this packager crosses the degraded streak.
+    degraded: bool,
 }
 
 impl DashPackager {
@@ -123,32 +128,22 @@ impl DashPackager {
             sync_recovery: false,
             skip_to_keyframe,
             pending_deletes: Vec::new(),
+            consecutive_out_of_tolerance: 0,
+            degraded: false,
         })
     }
 
-    /// Advance media timeline without producing an fMP4 (missing/corrupt HLS segment).
+    /// Note a missing/corrupt upstream HLS segment without writing a phantom MPD `S`.
+    ///
+    /// Origin CMAF contract: every timeline entry must have a fetchable `seg_N.m4s`.
     pub fn inject_gap(&mut self, duration_ticks: u64) {
         let duration_ticks = duration_ticks.max(1);
-        let start_ticks = self.next_start_ticks;
-        self.next_start_ticks = start_ticks.saturating_add(duration_ticks);
-        if self.segmenter.is_some() && self.started_on_video_sync {
-            let number = self.next_segment_number;
-            self.timeline.push_back(TimelineEntry {
-                number,
-                start_ticks,
-                duration_ticks,
-            });
-            self.next_segment_number = number.saturating_add(1);
-            self.mpd_dirty = true;
-            warn!(
-                number,
-                start_ticks,
-                duration_ticks,
-                "injected DASH timeline gap (no media segment)"
-            );
-            self.prune_window();
-            self.flush_mpd_if_dirty();
-        }
+        origin_metrics::record_gap_skipped();
+        warn!(
+            duration_ticks,
+            channel = %self.channel_id,
+            "skipped ingest gap (no phantom MPD S; metrics only)"
+        );
     }
 
     /// Enter keyframe-wait mode after TS discontinuity without HLS reset.
@@ -459,6 +454,19 @@ impl DashPackager {
                 duration_ticks,
             });
             debug!(segment = number, start_ticks, duration_ticks, "queued media segment");
+            if origin_metrics::record_segment_duration_ticks(
+                duration_ticks,
+                &mut self.consecutive_out_of_tolerance,
+            ) && !self.degraded
+            {
+                self.degraded = true;
+                warn!(
+                    channel = %self.channel_id,
+                    segment = number,
+                    duration_ticks,
+                    "channel segment duration degraded (consecutive out of [1.5, 2.5]s)"
+                );
+            }
             self.next_segment_number = self.next_segment_number.saturating_add(1);
             self.mpd_dirty = true;
         }
@@ -514,7 +522,8 @@ impl DashPackager {
             .get_or_insert_with(|| mpd::availability_start_for_live_edge(Utc::now(), &entries));
         let video = MpdTrackInfo::from_video(video_cfg);
         let audio = MpdTrackInfo::from_audio(audio_cfg);
-        let xml = mpd::render_live_mpd(&entries, ast, &video, Some(&audio));
+        // HLS ingest keeps a stable Period; rtmp2dash bumps this on generation reset.
+        let xml = mpd::render_live_mpd(&entries, ast, &video, Some(&audio), "0");
         self.writer.enqueue("index.mpd", xml.into_bytes());
         self.flush_pending_deletes();
     }
@@ -719,9 +728,11 @@ mod tests {
         let cache = CacheConfig {
             dir: dir.path().to_path_buf(),
             segment_duration_secs: 2.0,
-            window_segments: 90,
+            window_segments: 90, dash_window_segments: 60,
             ttl_secs: None,
+            max_retain_secs: 300,
             cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
         };
         // PackagerWriter::spawn needs a runtime.
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -773,9 +784,11 @@ mod tests {
         let cache = CacheConfig {
             dir: dir.path().to_path_buf(),
             segment_duration_secs: 2.0,
-            window_segments: 90,
+            window_segments: 90, dash_window_segments: 60,
             ttl_secs: None,
+            max_retain_secs: 300,
             cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
         };
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
@@ -825,9 +838,11 @@ mod tests {
         let cache = CacheConfig {
             dir: dir.path().to_path_buf(),
             segment_duration_secs: 2.0,
-            window_segments: 90,
+            window_segments: 90, dash_window_segments: 60,
             ttl_secs: None,
+            max_retain_secs: 300,
             cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
         };
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
@@ -890,9 +905,11 @@ mod tests {
         let cache = CacheConfig {
             dir: dir.path().to_path_buf(),
             segment_duration_secs: 2.0,
-            window_segments: 90,
+            window_segments: 90, dash_window_segments: 60,
             ttl_secs: None,
+            max_retain_secs: 300,
             cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
         };
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
@@ -943,14 +960,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn inject_gap_advances_timeline() {
+    async fn inject_gap_does_not_write_phantom_timeline() {
         let dir = tempdir().unwrap();
         let cache = CacheConfig {
             dir: dir.path().to_path_buf(),
             segment_duration_secs: 2.0,
-            window_segments: 90,
+            window_segments: 90, dash_window_segments: 60,
             ttl_secs: None,
+            max_retain_secs: 300,
             cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
         };
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
@@ -962,7 +981,10 @@ mod tests {
         .unwrap();
         packager.next_start_ticks = 5000;
         packager.inject_gap(2000);
-        assert_eq!(packager.next_start_ticks, 7000);
+        // Metrics-only: do not advance timeline clocks or allocate seg numbers.
+        assert_eq!(packager.next_start_ticks, 5000);
+        assert!(packager.timeline.is_empty());
+        assert_eq!(packager.next_segment_number, 1);
 
         packager.started_on_video_sync = true;
         packager.segmenter = DashPackager::build_segmenter(
@@ -970,11 +992,8 @@ mod tests {
             fake_aac(44100),
             2.0,
         );
-        packager.next_start_ticks = 8000;
         packager.inject_gap(1500);
-        assert_eq!(packager.next_start_ticks, 9500);
-        assert_eq!(packager.timeline.len(), 1);
-        assert_eq!(packager.timeline[0].start_ticks, 8000);
-        assert_eq!(packager.timeline[0].duration_ticks, 1500);
+        assert!(packager.timeline.is_empty());
+        assert_eq!(packager.next_segment_number, 1);
     }
 }

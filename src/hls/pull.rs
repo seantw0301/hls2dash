@@ -4,9 +4,11 @@ use crate::cache::RetentionRegistry;
 use crate::config::{CacheConfig, MpegTsConfig, OutputMode, RecoveryConfig};
 use crate::dash::DashPackager;
 use crate::demux::TsDemuxBridge;
+use crate::hls::dash_tap::DashTap;
 use crate::hls::dedup::{
     ContentDedupAction, SegmentDedup, SeqOrderAction,
 };
+use crate::hls::line_guard::LineGuard;
 use crate::hls::playlist::{
     fetch_text, parse_media_playlist, resolve_media_playlist_url, resolve_uri, MediaPlaylist,
     PlaylistSegment,
@@ -18,7 +20,7 @@ use reqwest::Client;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -31,12 +33,14 @@ pub async fn run_forever(
     hls_url: String,
     channel: String,
     out_dir: PathBuf,
+    dash_dir: PathBuf,
     cache: CacheConfig,
     reconnect_secs: u64,
     output_mode: OutputMode,
     mpegts: MpegTsConfig,
     recovery: RecoveryConfig,
     retention: Arc<RetentionRegistry>,
+    dash_retention: Arc<RetentionRegistry>,
     cancel: CancellationToken,
     last_error: ErrorSlot,
 ) {
@@ -48,6 +52,11 @@ pub async fn run_forever(
         reconnect_secs = reconnect.as_secs(),
         "pull worker started"
     );
+
+    // One tap for the worker's lifetime: numbering survives HLS reconnects.
+    let tap = (output_mode == OutputMode::Both).then(|| {
+        DashTap::spawn(channel.clone(), dash_dir.clone(), &cache, &recovery, dash_retention)
+    });
 
     loop {
         if cancel.is_cancelled() {
@@ -70,7 +79,10 @@ pub async fn run_forever(
                 )
                 .await
             }
-            OutputMode::Mpegts => {
+            OutputMode::Mpegts | OutputMode::Both => {
+                if let Some(tap) = &tap {
+                    tap.reset();
+                }
                 pull_session_mpegts(
                     &client,
                     &hls_url,
@@ -80,6 +92,7 @@ pub async fn run_forever(
                     &mpegts,
                     &recovery,
                     &retention,
+                    tap.as_ref(),
                     &cancel,
                     &last_error,
                 )
@@ -118,10 +131,13 @@ pub async fn run_forever(
         }
     }
 
+    if let Some(tap) = tap {
+        tap.close().await;
+    }
     info!(channel = %channel, "pull worker exited");
 }
 
-fn prepare_ts_bytes(raw: &[u8], recovery: &RecoveryConfig) -> Result<Vec<u8>> {
+pub(super) fn prepare_ts_bytes(raw: &[u8], recovery: &RecoveryConfig) -> Result<Vec<u8>> {
     if recovery.ts_resync_packets {
         let (ts, stats) = repair_ts_packets(raw)?;
         if stats.packets_dropped > 0 || stats.resync_count > 0 {
@@ -457,7 +473,7 @@ async fn pull_session_dash(
     Ok(())
 }
 
-/// HLS → continuous TS stitch (no CMAF).
+/// HLS → continuous TS stitch; `tap` also hands each segment to the DASH side.
 async fn pull_session_mpegts(
     client: &Client,
     hls_url: &str,
@@ -467,6 +483,7 @@ async fn pull_session_mpegts(
     mpegts: &MpegTsConfig,
     recovery: &RecoveryConfig,
     retention: &Arc<RetentionRegistry>,
+    tap: Option<&DashTap>,
     cancel: &CancellationToken,
     last_error: &ErrorSlot,
 ) -> Result<()> {
@@ -494,6 +511,8 @@ async fn pull_session_mpegts(
     let keep_on_start = (mpegts.live_holdback_segments + mpegts.min_buffer_segments)
         .max(3) as usize;
     let poll_factor = mpegts.ingest_poll_factor.clamp(0.05, 1.0);
+    let mut line = LineGuard::default();
+    let mut foreign_noted = false;
 
     loop {
         if cancel.is_cancelled() {
@@ -512,6 +531,17 @@ async fn pull_session_mpegts(
         started = true;
 
         let pl: MediaPlaylist = parse_media_playlist(&body)?;
+        if !line.accept(&pl, Instant::now()) {
+            if !foreign_noted {
+                foreign_noted = true;
+                warn!(channel, "upstream URL alternates between encoders; keeping the current one");
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+            }
+        }
         let poll = Duration::from_secs_f64((pl.target_duration * poll_factor).clamp(0.5, 6.0));
 
         if let Some(tail) = pl.segments.last() {
@@ -521,6 +551,9 @@ async fn pull_session_mpegts(
                 dedup.clear();
                 stitcher.prepare_for_reconnect()?;
                 last_seq = None;
+                if let Some(tap) = tap {
+                    tap.reset();
+                }
             }
         }
 
@@ -536,6 +569,7 @@ async fn pull_session_mpegts(
             if cancel.is_cancelled() {
                 break;
             }
+            let had_seq = last_seq.is_some();
             if !prepare_segment_seq_mpegts(
                 channel,
                 seg,
@@ -546,18 +580,27 @@ async fn pull_session_mpegts(
             )? {
                 continue;
             }
+            if let (Some(tap), true, None) = (tap, had_seq, last_seq) {
+                tap.reset(); // MEDIA-SEQUENCE restarted
+            }
 
             if detect_sequence_gap(channel, last_seq, seg.seq) {
                 let gap_dur = seg.duration_secs.max(0.1);
                 stitcher
                     .skip_segment(gap_dur)
                     .with_context(|| format!("skip gap before segment {}", seg.seq))?;
+                if let Some(tap) = tap {
+                    tap.gap(gap_dur);
+                }
             }
 
             if seg.discontinuity {
                 warn!(channel, seq = seg.seq, "HLS discontinuity; resetting TS stitch generation");
                 dedup.clear();
                 stitcher.prepare_for_reconnect()?;
+                if let Some(tap) = tap {
+                    tap.reset();
+                }
             }
 
             let seg_url = resolve_uri(&playlist_url, &seg.uri)?;
@@ -583,6 +626,9 @@ async fn pull_session_mpegts(
                         stitcher
                             .skip_segment(seg.duration_secs.max(0.1))
                             .with_context(|| format!("skip segment {}", seg.seq))?;
+                        if let Some(tap) = tap {
+                            tap.gap(seg.duration_secs);
+                        }
                         last_seq = Some(seg.seq);
                         continue;
                     }
@@ -594,6 +640,9 @@ async fn pull_session_mpegts(
                 SegmentIngestDecision::Skip => continue,
                 SegmentIngestDecision::ResetAndIngest => {
                     stitcher.prepare_for_reconnect()?;
+                    if let Some(tap) = tap {
+                        tap.reset();
+                    }
                     let _ = dedup.check_content(channel, seg.seq, &bytes);
                 }
                 SegmentIngestDecision::Ingest => {}
@@ -618,6 +667,9 @@ async fn pull_session_mpegts(
                 }
             }
             last_seq = Some(seg.seq);
+            if let Some(tap) = tap {
+                tap.segment(bytes, seg.duration_secs);
+            }
 
             if let Ok(mut slot) = last_error.lock() {
                 *slot = None;

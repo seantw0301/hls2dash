@@ -8,6 +8,7 @@
 //! When pacing is enabled, each segment is split into TS-aligned sub-chunks
 //! sent evenly across the segment duration instead of one burst + silence.
 
+use super::proto::{gen_tracker, resume_start, Event, ProtoSession, Resume};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use crate::cache::RetentionRegistry;
@@ -37,6 +38,8 @@ pub struct MpegTsStreamOpts {
     /// Sub-chunk spacing when `pace_egress` is true (milliseconds).
     pub egress_chunk_ms: u64,
     pub default_segment_duration_secs: f64,
+    /// AvRelay proto v1 (`X-AvRelay-Proto: 1`): `Some(resume)` enables control packets.
+    pub proto: Option<Option<Resume>>,
 }
 
 impl Default for MpegTsStreamOpts {
@@ -50,6 +53,7 @@ impl Default for MpegTsStreamOpts {
             pace_egress: true,
             egress_chunk_ms: DEFAULT_EGRESS_CHUNK_MS,
             default_segment_duration_secs: DEFAULT_SEG_DUR_SECS,
+            proto: None,
         }
     }
 }
@@ -71,6 +75,8 @@ pub struct MpegTsStreamer {
     gen_floor: Option<u64>,
     /// In-progress smooth egress for the current segment.
     smooth: Option<SmoothSegment>,
+    /// Negotiated AvRelay proto session (None = legacy behavior).
+    proto: Option<ProtoSession>,
 }
 
 /// Evenly paced sub-chunks of one on-disk segment.
@@ -129,10 +135,14 @@ impl MpegTsStreamer {
             next_number: None,
             gen_floor: None,
             smooth: None,
+            proto: opts.proto.map(ProtoSession::new),
         }
     }
 
     async fn run(mut self, tx: mpsc::Sender<Result<Bytes, std::io::Error>>) {
+        if self.proto.is_some() && self.start_proto(&tx).await {
+            return;
+        }
         if !self.wait_for_min_buffer(&tx).await {
             return;
         }
@@ -182,6 +192,11 @@ impl MpegTsStreamer {
             match self.next_chunk().await {
                 Ok(Some((chunk, dur_secs, seg_num))) => {
                     self.touch_cursor(&mut active_cursor, seg_num);
+                    if self.proto.is_some()
+                        && self.emit_segment_events(&tx, &chunk, dur_secs, seg_num).await
+                    {
+                        break;
+                    }
                     if underrun {
                         underrun = false;
                         tracing::debug!(
@@ -192,7 +207,13 @@ impl MpegTsStreamer {
 
                     if self.pace_egress {
                         if chunk.is_empty() {
-                            if self.sleep_duration(dur_secs, &tx).await {
+                            let closed = if self.proto.is_some() {
+                                let d = Duration::from_secs_f64(dur_secs.clamp(0.1, 60.0));
+                                self.idle_sleep(d, &tx).await
+                            } else {
+                                self.sleep_duration(dur_secs, &tx).await
+                            };
+                            if closed {
                                 break;
                             }
                             last_progress = Instant::now();
@@ -219,9 +240,16 @@ impl MpegTsStreamer {
                             channel = %self.channel_id,
                             "mpegts stream idle timeout; flushing"
                         );
+                        self.emit_bye(&tx, "idle timeout").await;
                         break;
                     }
-                    tokio::time::sleep(self.poll).await;
+                    if self.proto.is_some() {
+                        if self.idle_sleep(self.poll, &tx).await {
+                            break;
+                        }
+                    } else {
+                        tokio::time::sleep(self.poll).await;
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -229,7 +257,11 @@ impl MpegTsStreamer {
                         error = %err,
                         "mpegts stream failed"
                     );
-                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    if self.proto.is_some() {
+                        self.emit_bye(&tx, &err.to_string()).await;
+                    } else {
+                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    }
                     break;
                 }
             }
@@ -238,6 +270,130 @@ impl MpegTsStreamer {
         if let Some(cursor) = active_cursor {
             self.retention
                 .unregister_mpegts_cursor(&self.channel_id, cursor);
+        }
+    }
+
+    /// Negotiated start: pick start point (resume or safe edge), send `HELLO`.
+    /// Returns true when the client is gone.
+    async fn start_proto(&mut self, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>) -> bool {
+        let segments = scan_ts_segments(&self.channel_dir).unwrap_or_default();
+        let (Some(&floor), Some(&live_edge)) = (segments.keys().next(), segments.keys().next_back())
+        else {
+            return self.emit(tx, Event::Hello, 0, 0, "").await;
+        };
+        let gen = gen_tracker().observe(&self.channel_id, live_edge);
+        let mut start = resolve_cursor(None, live_edge, floor, self.holdback, self.max_lag).0;
+        if let Some(p) = self.proto.as_mut() {
+            p.gen = gen;
+            p.gen_known = true;
+            p.buffered = segments.len().min(u16::MAX as usize) as u16;
+            if let Some(next) = resume_start(p.resume, gen, &segments) {
+                start = next;
+                self.next_number = Some(next);
+                p.set_pending(Event::Discont, "resume");
+                tracing::info!(channel = %self.channel_id, gen, seq = next, "mpegts proto resume");
+            }
+        }
+        self.emit(tx, Event::Hello, start, 0, "").await
+    }
+
+    /// Generation reset for a negotiated client: keep the body open and restart
+    /// from the new generation's safe edge (next segment is preceded by `RESET`).
+    fn proto_reset(&mut self, live_edge: u64, floor: u64, gen_bumped: bool) {
+        let Some(p) = self.proto.as_mut() else {
+            return;
+        };
+        if !gen_bumped {
+            p.gen = gen_tracker().force_reset(&self.channel_id, p.gen, live_edge);
+        }
+        tracing::info!(
+            channel = %self.channel_id,
+            cursor = self.next_number.unwrap_or(0),
+            live_edge,
+            gen = p.gen,
+            "upstream generation reset; mpegts proto RESET (stream kept open)"
+        );
+        p.set_pending(Event::Reset, "upstream generation reset");
+        self.gen_floor = Some(floor);
+        self.next_number = None;
+        self.smooth = None;
+    }
+
+    /// `DISCONT`/`RESET` (pending) + `SEGMENT`, or `GAP` for a payload-less segment.
+    async fn emit_segment_events(
+        &mut self,
+        tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        chunk: &Bytes,
+        dur_secs: f64,
+        seg_num: u64,
+    ) -> bool {
+        if chunk.is_empty() {
+            let dur_ms = (dur_secs.max(0.0) * 1000.0).round().min(u32::MAX as f64) as u32;
+            if let Some(p) = self.proto.as_mut() {
+                p.set_pending(Event::Discont, "gap");
+            }
+            return self.emit(tx, Event::Gap, seg_num, dur_ms, "").await;
+        }
+        let pending = self.proto.as_mut().and_then(|p| p.take_pending());
+        if let Some((event, reason)) = pending {
+            if self.emit(tx, event, seg_num, 0, &reason).await {
+                return true;
+            }
+        }
+        self.emit(tx, Event::Segment, seg_num, 0, "").await
+    }
+
+    /// Send one control packet (no-op for legacy clients). True = client gone.
+    async fn emit(
+        &mut self,
+        tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+        event: Event,
+        seq: u64,
+        dur_ms: u32,
+        reason: &str,
+    ) -> bool {
+        let Some(p) = self.proto.as_mut() else {
+            return false;
+        };
+        let pkt = p.packet(event, seq, dur_ms, reason);
+        tx.send(Ok(pkt)).await.is_err()
+    }
+
+    async fn emit_bye(&mut self, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, reason: &str) {
+        let seq = self.next_number.unwrap_or(0);
+        let _ = self.emit(tx, Event::Bye, seq, 0, reason).await;
+    }
+
+    /// Wait `d` without media; negotiated clients get `HEARTBEAT` every 1 s.
+    /// Returns true when the client is gone.
+    async fn idle_sleep(
+        &mut self,
+        d: Duration,
+        tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    ) -> bool {
+        let deadline = Instant::now() + d;
+        loop {
+            let due = self.proto.as_ref().map(|p| p.heartbeat_due_in());
+            if due == Some(Duration::ZERO) {
+                let seq = self.next_number.unwrap_or(0);
+                if self.emit(tx, Event::Heartbeat, seq, 0, "").await {
+                    return true;
+                }
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let mut step = deadline - now;
+            if let Some(due) = due {
+                step = step.min(due);
+            }
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return true,
+                _ = tokio::time::sleep(step) => {}
+            }
         }
     }
 
@@ -279,7 +435,7 @@ impl MpegTsStreamer {
     }
 
     /// Block until `min_buffer` segments exist (or client disconnects / idle).
-    async fn wait_for_min_buffer(&self, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>) -> bool {
+    async fn wait_for_min_buffer(&mut self, tx: &mpsc::Sender<Result<Bytes, std::io::Error>>) -> bool {
         let started = Instant::now();
         loop {
             if tx.is_closed() {
@@ -303,6 +459,10 @@ impl MpegTsStreamer {
                     min_buffer = self.min_buffer,
                     "mpegts buffer wait timed out"
                 );
+                if self.proto.is_some() {
+                    self.emit_bye(tx, "min_buffer timeout").await;
+                    return false;
+                }
                 let _ = tx
                     .send(Err(std::io::Error::other(
                         "mpegts buffer not ready (min_buffer timeout)",
@@ -310,7 +470,13 @@ impl MpegTsStreamer {
                     .await;
                 return false;
             }
-            tokio::time::sleep(self.poll).await;
+            if self.proto.is_some() {
+                if self.idle_sleep(self.poll, tx).await {
+                    return false;
+                }
+            } else {
+                tokio::time::sleep(self.poll).await;
+            }
         }
     }
 
@@ -326,11 +492,38 @@ impl MpegTsStreamer {
             self.gen_floor = Some(floor);
         }
 
+        let buffered = segments.len().min(u16::MAX as usize) as u16;
+        let mut reset = false;
+        let mut gen_bumped = false;
+        if let Some(p) = self.proto.as_mut() {
+            p.buffered = buffered;
+            let gen = gen_tracker().observe(&self.channel_id, live_edge);
+            if !p.gen_known {
+                p.gen = gen;
+                p.gen_known = true;
+            } else if gen != p.gen {
+                p.gen = gen;
+                reset = true;
+                gen_bumped = true;
+            }
+        }
+
         // True generation wipe: live edge fell below the floor we joined with.
         if let Some(gen_floor) = self.gen_floor {
             if live_edge < gen_floor {
-                return Err(anyhow!("ts cache generation changed; reconnect"));
+                if self.proto.is_none() {
+                    return Err(anyhow!("ts cache generation changed; reconnect"));
+                }
+                reset = true;
             }
+        }
+        if !reset && self.proto.is_some() {
+            let (_, jump) =
+                resolve_cursor(self.next_number, live_edge, floor, self.holdback, self.max_lag);
+            reset = jump == CursorJump::Rewind;
+        }
+        if reset && self.proto.is_some() {
+            self.proto_reset(live_edge, floor, gen_bumped);
         }
 
         let (next, jump) =
@@ -345,6 +538,9 @@ impl MpegTsStreamer {
                     holdback = self.holdback,
                     "mpegts client lagging; jumping to safe live edge"
                 );
+                if let Some(p) = self.proto.as_mut() {
+                    p.set_pending(Event::Discont, "lag jump");
+                }
             }
             CursorJump::Rewind => {
                 tracing::info!(
@@ -373,7 +569,10 @@ impl MpegTsStreamer {
         };
 
         let dur_path = path.with_extension("dur");
-        if !path.exists() && dur_path.exists() {
+        // Proto clients: a `.dur`-only entry (scan stores the `.dur` path) is a gap.
+        // Legacy path keeps today's check unchanged.
+        let dur_only = self.proto.is_some() && path.extension().is_some_and(|e| e == "dur");
+        if dur_only || (!path.exists() && dur_path.exists()) {
             // Skipped segment (gap): pace through duration without TS payload.
             let dur = read_segment_duration(path, self.default_dur).await;
             self.retention.touch_seg(&self.channel_id, next);
@@ -526,14 +725,25 @@ async fn read_segment_duration(ts_path: &Path, fallback: f64) -> f64 {
     }
 }
 
-/// True when channel cache has at least `min_buffer` continuous TS segments.
-pub fn channel_mpegts_ready(channel_dir: &Path, min_buffer: u64) -> bool {
-    let need = min_buffer.max(1);
+/// Number of cached continuous TS segments (`.ts` or `.dur`-only) for a channel.
+pub fn channel_mpegts_buffered(channel_dir: &Path) -> u64 {
+    scan_ts_segments(channel_dir).map(|s| s.len() as u64).unwrap_or(0)
+}
+
+/// Current AvRelay proto generation for `X-Trans-Gen` (0 when cache is empty).
+pub fn mpegts_channel_gen(channel_id: &str, channel_dir: &Path) -> u32 {
     match scan_ts_segments(channel_dir) {
-        Ok(s) => (s.len() as u64) >= need,
-        Err(_) => false,
+        Ok(s) => match s.keys().next_back() {
+            Some(&edge) => gen_tracker().observe(channel_id, edge),
+            None => 0,
+        },
+        Err(_) => 0,
     }
 }
+
+#[cfg(test)]
+#[path = "streamer_proto_tests.rs"]
+mod proto_tests;
 
 #[cfg(test)]
 mod tests {

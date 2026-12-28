@@ -30,8 +30,12 @@ tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "set-header"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-transmux = "0.15"
+transmux = "=0.15.3"
+cmaf-origin = { path = "../cmaf-origin" }
+fleet-logging = { path = "../p2p/fleet-logging" }
+source_server = { path = "../p2p/source_server" }
 url = "2"
 
 [dev-dependencies]
+filetime = "0.2"
 tempfile = "3"
