@@ -66,6 +66,7 @@
 - `both`：mpegts session 下載的每片同時交給 `hls::dash_tap`（獨立 task、有界佇列）封裝成 CMAF。佇列滿就丟片並記 gap，DASH 端任何錯誤都不影響 mpegts。
 - `source.enable`：同一行程啟動 `source_server` 函式庫，直接讀磁碟上的 DASH 片段，提供 HLS／edge 推送給 P2P 機隊；埠號與權杖同獨立版。
 - `hls::pacer`：DASH 端依播放速度逐 GOP 釋出，避免上游長片造成直播端跳動；積壓超過「一片上游＋4 秒」才提早送出。
+- `dash::startup`：影像與聲音設定到齊前暫存樣本，每台上限 16 MiB，只從關鍵影格開始留；上游只剩聲音時不暫存。缺一種超過 10 秒印一次警告（`channel`、`missing`），之後每 5 分鐘一次，恢復時印一行 info。
 - `hls::line_guard`：mpegts 拉流只跟同一條上游線路，避免多台編碼器輪流回應造成反覆重置。
 
 ## 記憶體配置器

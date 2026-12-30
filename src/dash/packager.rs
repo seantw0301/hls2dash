@@ -3,6 +3,7 @@ use crate::config::CacheConfig;
 use crate::dash::fmp4_duration::{first_tfdt_base_time, first_traf_duration_ticks};
 use crate::dash::mpd::{self, MpdTrackInfo, TimelineEntry};
 use crate::dash::origin_metrics;
+use crate::dash::startup::StartupBuffer;
 use crate::dash::writer::{clear_channel_dir, PackagerWriter};
 use crate::demux::{AccessUnit, AUDIO_TRACK_ID, TIMESCALE, VIDEO_TRACK_ID};
 use anyhow::Result;
@@ -11,10 +12,10 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{debug, info, warn};
 use transmux::{CodecConfig, Sample, Segmenter, TrackSpec};
 
-const MAX_PENDING_SAMPLE_BYTES: usize = 64 * 1024 * 1024;
 /// Keep segments a bit longer on disk than advertised so late clients don't 404.
 const PRUNE_GRACE_SEGMENTS: u64 = 2;
 
@@ -42,8 +43,7 @@ pub struct DashPackager {
     /// which eventually stalls playback at the end of the first window.
     availability_start_time: Option<DateTime<Utc>>,
     /// Preserve startup samples until both AVC and AAC configurations arrive.
-    pending_samples: VecDeque<(u32, Sample)>,
-    pending_sample_bytes: usize,
+    startup: StartupBuffer,
     /// CMAF video segments must begin on a random-access sample.
     started_on_video_sync: bool,
     /// Coalesce MPD rewrites to at most once per `drain_ready` batch.
@@ -121,8 +121,7 @@ impl DashPackager {
             timeline: VecDeque::new(),
             next_start_ticks: 0,
             availability_start_time: None,
-            pending_samples: VecDeque::new(),
-            pending_sample_bytes: 0,
+            startup: StartupBuffer::default(),
             started_on_video_sync: false,
             mpd_dirty: false,
             sync_recovery: false,
@@ -233,8 +232,7 @@ impl DashPackager {
         self.segmenter = None;
         self.video_config = None;
         self.audio_config = None;
-        self.pending_samples.clear();
-        self.pending_sample_bytes = 0;
+        self.startup.clear();
         self.started_on_video_sync = false;
         self.sync_recovery = false;
         self.mpd_dirty = false;
@@ -287,8 +285,7 @@ impl DashPackager {
             let _ = seg.take_ready();
         }
         self.segmenter = None;
-        self.pending_samples.clear();
-        self.pending_sample_bytes = 0;
+        self.startup.clear();
         self.started_on_video_sync = false;
         self.sync_recovery = false;
         self.mpd_dirty = false;
@@ -337,7 +334,7 @@ impl DashPackager {
         };
         self.writer.enqueue("init.mp4", init);
         self.segmenter = Some(segmenter);
-        self.replay_pending_samples();
+        self.replay_startup_samples();
         info!(
             dir = %self.out_dir.display(),
             segment_duration_secs = self.segment_duration_secs,
@@ -366,41 +363,28 @@ impl DashPackager {
     /// Push one sample into the segmenter and drain any completed media segments.
     fn push_sample(&mut self, track_id: u32, sample: Sample) {
         if self.segmenter.is_none() {
-            self.queue_pending_sample(track_id, sample);
+            let now = Instant::now();
+            self.startup.push(track_id, sample, now);
+            self.startup.report(&self.channel_id, self.missing_config(), now);
             return;
         }
         self.push_ready_sample(track_id, sample);
     }
 
-    fn queue_pending_sample(&mut self, track_id: u32, sample: Sample) {
-        self.pending_sample_bytes = self.pending_sample_bytes.saturating_add(sample.data.len());
-        self.pending_samples.push_back((track_id, sample));
-        while self.pending_sample_bytes > MAX_PENDING_SAMPLE_BYTES {
-            let Some((_, dropped)) = self.pending_samples.pop_front() else {
-                break;
-            };
-            self.pending_sample_bytes =
-                self.pending_sample_bytes.saturating_sub(dropped.data.len());
-            warn!("startup sample buffer exceeded 64 MiB; dropped oldest sample");
+    fn missing_config(&self) -> &'static str {
+        match (&self.video_config, &self.audio_config) {
+            (None, None) => "video+audio",
+            (None, Some(_)) => "video",
+            (Some(_), None) => "audio",
+            (Some(_), Some(_)) => "none (segmenter failed)",
         }
     }
 
-    fn replay_pending_samples(&mut self) {
-        let first_sync = self
-            .pending_samples
-            .iter()
-            .position(|(track_id, sample)| *track_id == VIDEO_TRACK_ID && sample.is_sync);
-        let Some(first_sync) = first_sync else {
-            self.pending_samples.clear();
-            self.pending_sample_bytes = 0;
+    fn replay_startup_samples(&mut self) {
+        let pending = self.startup.start(&self.channel_id, Instant::now());
+        if pending.is_empty() {
             debug!("waiting for first video keyframe after codec configuration");
-            return;
-        };
-        for _ in 0..first_sync {
-            self.pending_samples.pop_front();
         }
-        let pending = std::mem::take(&mut self.pending_samples);
-        self.pending_sample_bytes = 0;
         for (track_id, sample) in pending {
             self.push_ready_sample(track_id, sample);
         }
@@ -725,15 +709,7 @@ mod tests {
         fs::write(dir.path().join("index.mpd"), b"stale").unwrap();
         fs::write(dir.path().join("init.mp4"), b"old").unwrap();
 
-        let cache = CacheConfig {
-            dir: dir.path().to_path_buf(),
-            segment_duration_secs: 2.0,
-            window_segments: 90, dash_window_segments: 60,
-            ttl_secs: None,
-            max_retain_secs: 300,
-            cleanup_interval_secs: 10,
-            reencode_profile: crate::config::ReencodeProfile::Off,
-        };
+        let cache = test_cache(dir.path());
         // PackagerWriter::spawn needs a runtime.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -760,6 +736,19 @@ mod tests {
         drop(packager);
     }
 
+    fn test_cache(dir: &Path) -> CacheConfig {
+        CacheConfig {
+            dir: dir.to_path_buf(),
+            segment_duration_secs: 2.0,
+            window_segments: 90,
+            dash_window_segments: 60,
+            ttl_secs: None,
+            max_retain_secs: 300,
+            cleanup_interval_secs: 10,
+            reencode_profile: crate::config::ReencodeProfile::Off,
+        }
+    }
+
     #[test]
     fn codec_config_eq_distinguishes_avc_profiles() {
         let a = fake_avc(0x4D, 1280, 720);
@@ -781,15 +770,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rotate_purges_old_segments_and_continues_numbering() {
         let dir = tempdir().unwrap();
-        let cache = CacheConfig {
-            dir: dir.path().to_path_buf(),
-            segment_duration_secs: 2.0,
-            window_segments: 90, dash_window_segments: 60,
-            ttl_secs: None,
-            max_retain_secs: 300,
-            cleanup_interval_secs: 10,
-            reencode_profile: crate::config::ReencodeProfile::Off,
-        };
+        let cache = test_cache(dir.path());
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
             &cache,
@@ -835,15 +816,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prepare_for_reconnect_wipes_generation_and_keeps_numbering() {
         let dir = tempdir().unwrap();
-        let cache = CacheConfig {
-            dir: dir.path().to_path_buf(),
-            segment_duration_secs: 2.0,
-            window_segments: 90, dash_window_segments: 60,
-            ttl_secs: None,
-            max_retain_secs: 300,
-            cleanup_interval_secs: 10,
-            reencode_profile: crate::config::ReencodeProfile::Off,
-        };
+        let cache = test_cache(dir.path());
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
             &cache,
@@ -902,15 +875,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn identical_config_resent_does_not_rotate() {
         let dir = tempdir().unwrap();
-        let cache = CacheConfig {
-            dir: dir.path().to_path_buf(),
-            segment_duration_secs: 2.0,
-            window_segments: 90, dash_window_segments: 60,
-            ttl_secs: None,
-            max_retain_secs: 300,
-            cleanup_interval_secs: 10,
-            reencode_profile: crate::config::ReencodeProfile::Off,
-        };
+        let cache = test_cache(dir.path());
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
             &cache,
@@ -962,15 +927,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn inject_gap_does_not_write_phantom_timeline() {
         let dir = tempdir().unwrap();
-        let cache = CacheConfig {
-            dir: dir.path().to_path_buf(),
-            segment_duration_secs: 2.0,
-            window_segments: 90, dash_window_segments: 60,
-            ttl_secs: None,
-            max_retain_secs: 300,
-            cleanup_interval_secs: 10,
-            reencode_profile: crate::config::ReencodeProfile::Off,
-        };
+        let cache = test_cache(dir.path());
         let mut packager = DashPackager::new(
             dir.path().to_path_buf(),
             &cache,
@@ -995,5 +952,35 @@ mod tests {
         packager.inject_gap(1500);
         assert!(packager.timeline.is_empty());
         assert_eq!(packager.next_segment_number, 1);
+    }
+
+    /// Upstream sends video only, then audio returns: output starts on a keyframe.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_starts_once_the_missing_track_appears() {
+        let dir = tempdir().unwrap();
+        let cache = test_cache(dir.path());
+        let out = dir.path().to_path_buf();
+        let mut packager = DashPackager::new(out, &cache, "test", test_retention(), true).unwrap();
+        let video = |i: u32| AccessUnit::VideoSample(Sample::new(vec![0; 100], 40, i % 50 == 0, 0));
+        packager
+            .handle_au(AccessUnit::VideoConfig { config: fake_avc(0x4D, 640, 360) })
+            .unwrap();
+        assert_eq!(packager.missing_config(), "audio");
+        for i in 0..100 {
+            packager.handle_au(video(i)).unwrap();
+        }
+        assert!(packager.timeline.is_empty());
+
+        packager
+            .handle_au(AccessUnit::AudioConfig { config: fake_aac(44100) })
+            .unwrap();
+        for i in 100..300 {
+            packager.handle_au(video(i)).unwrap();
+            let audio = Sample::new(vec![0; 100], 40, true, 0);
+            packager.handle_au(AccessUnit::AudioSample(audio)).unwrap();
+        }
+        packager.finish().await;
+        assert!(!packager.timeline.is_empty());
+        assert!(dir.path().join("index.mpd").exists());
     }
 }
